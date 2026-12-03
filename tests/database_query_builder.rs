@@ -1402,7 +1402,7 @@ async fn rows_as_tuples() -> laravel::Result<()> {
 
 async fn json_paths() -> laravel::Result<()> {
     let users = || db::table("qb_users");
-    let options = json!({ "theme": "light", "size": 3, "enabled": true, "tags": ["a"] });
+    let options = json!({ "theme": "light", "size": 3, "enabled": true, "tags": ["a"], "icon": "🦀" });
     let id = users()
         .insert_get_id(
             values! { name: "Json", email: "json@example.com", options: &options },
@@ -1420,6 +1420,8 @@ async fn json_paths() -> laravel::Result<()> {
     );
     assert_eq!(users().filter(col("options->size").is_in([3, 4])).count().await?, 1);
     assert_eq!(json_user.value::<String>("options->tags[0]").await?, Some("a".into()));
+    assert_eq!(json_user.value::<String>("options->icon").await?, Some("🦀".into()));
+    assert_eq!(users().filter(col("options->icon").eq("🦀")).count().await?, 1);
 
     json_user
         .update(values! {
@@ -2006,6 +2008,13 @@ async fn query_builder_runs_on_mysql() -> laravel::Result<()> {
 
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MARIADB_URL pointing to a disposable MariaDB 11.7 or later database"]
+async fn query_builder_runs_on_mariadb() -> laravel::Result<()> {
+    execution_contract(definition(std::env::var("LARAVEL_TEST_MARIADB_URL")?)).await
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL 8 or later database"]
 async fn json_null_checks_work_with_a_binary_mysql_connection_collation() -> laravel::Result<()> {
     let connection = DatabaseManager::new(&Database::default(), "/tmp")
@@ -2431,22 +2440,27 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
     );
 
     #[cfg(feature = "database-mysql")]
-    for conn in [mysql(), mariadb()] {
+    for (conn, read) in [
+        (mysql(), "json_unquote(json_extract(`preferences`, PATH))"),
+        (mariadb(), "json_value(`preferences`, PATH)"),
+    ] {
+        let read = |path: &str| read.replace("PATH", path);
         assert_sql(
             &build(conn),
-            concat!(
+            &[
                 "select * from `users` where `tenant_id` = ? and (",
                 "coalesce(json_contains(`roles`, ?), 0) ",
                 "or (json_extract(`preferences`, '$.\"notifications\".\"email\"') is null ",
                 "or json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) = json_type('null')) ",
                 "or not (`team_id` <=> ?) ",
                 "or `name` like ? ",
-                "or json_unquote(json_extract(`preferences`, '$.\"theme\"')) collate utf8mb4_unicode_ci like ?) ",
+                &format!("or {} collate utf8mb4_unicode_ci like ?) ", read("'$.\"theme\"'")),
                 "and not (`name` like ? ",
                 "or coalesce(json_contains(`roles`, ?), 0)) ",
                 "and ((year(`created_at`) = ? and month(`created_at`) >= ?) ",
-                "or (`team_id` <=> ? and json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) = ?))",
-            ),
+                &format!("or (`team_id` <=> ? and {} = ?))", read("'$.\"languages\"[0]'")),
+            ]
+            .concat(),
             &[
                 value(1_i64),
                 text(r#"["admin","editor"]"#),

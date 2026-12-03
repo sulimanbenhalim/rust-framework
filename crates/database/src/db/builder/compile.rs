@@ -178,7 +178,8 @@ enum Operand {
     Plain,
     /// PostgreSQL compares non-text values with `jsonb`, as JSON.
     Jsonb,
-    /// MySQL extracts JSON booleans as the text `true` and `false`.
+    /// MySQL extracts JSON booleans as the text `true` and `false`. MariaDB's `json_value` reads
+    /// them as `1` and `0`, so a comparison with booleans reads the path with `json_extract`.
     BooleanText,
 }
 
@@ -594,6 +595,15 @@ impl Compiler<'_> {
             self.expr(left)?;
             return Ok(Operand::Plain);
         };
+        let booleans = values
+            .iter()
+            .all(|value| matches!(value.0, ExprKind::Value(Value::Boolean(Some(_)))));
+        if self.driver == Driver::MariaDb && booleans {
+            self.sql.push_str("json_extract(");
+            self.json_document_and_path(left)?;
+            self.sql.push(')');
+            return Ok(Operand::BooleanText);
+        }
         let operand = match self.driver {
             Driver::Postgres if values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
             Driver::MySql | Driver::MariaDb => Operand::BooleanText,
@@ -809,6 +819,8 @@ impl Compiler<'_> {
     }
 
     /// Read the value at a JSON path as text, or as `jsonb` on PostgreSQL when `jsonb` is set.
+    /// MariaDB reads it with `json_value`, as Laravel does, since its `json_unquote` returns utf8mb3
+    /// text, which turns 4-byte characters into `?`.
     fn json_read(&mut self, path: &JsonPath, jsonb: bool) -> Result<()> {
         let (column, json) = (&path.column, path.keys.as_slice());
         match self.driver {
@@ -819,12 +831,19 @@ impl Compiler<'_> {
                 }
                 self.json_arrows(json, !jsonb)?;
             }
-            Driver::MySql | Driver::MariaDb => {
+            Driver::MySql => {
                 self.sql.push_str("json_unquote(json_extract(");
                 self.column_name(column);
                 self.sql.push_str(", ");
                 self.json_path(json)?;
                 self.sql.push_str("))");
+            }
+            Driver::MariaDb => {
+                self.sql.push_str("json_value(");
+                self.column_name(column);
+                self.sql.push_str(", ");
+                self.json_path(json)?;
+                self.sql.push(')');
             }
             Driver::Sqlite => {
                 self.sql.push_str("json_extract(");
